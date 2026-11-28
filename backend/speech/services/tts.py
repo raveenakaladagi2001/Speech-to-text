@@ -25,7 +25,7 @@ GEMINI_STYLE = (
     "Read the following aloud like a polished professional narrator: confident, composed and authoritative yet warm, "
     "with crisp diction, a steady measured pace, natural pauses at punctuation and well-judged emphasis: "
 )
-_CACHE_SIZE = 4  # recent premium-voice results: replaying the same text costs no quota and answers instantly
+_CACHE_SIZE = 40  # recent premium-voice pieces (long texts are read in several pieces): replaying the same text costs no quota and answers instantly
 _cache: "OrderedDict[tuple, bytes]" = OrderedDict()
 
 
