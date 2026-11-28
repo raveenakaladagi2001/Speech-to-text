@@ -1,0 +1,13 @@
+django>=5.2
+channels>=4.2          # WebSocket support (live transcription)
+daphne>=4.1            # ASGI server used by `manage.py runserver`
+django-cors-headers>=4.4
+pydantic>=2.8          # request validation
+pydantic-settings>=2.4 # reads backend/.env
+google-genai>=1.0
+gtts>=2.5
+edge-tts>=6.1          # professional neural voices for Listen (falls back to gTTS if missing)
+numpy
+faster-whisper>=1.0    # only needed when STT_PROVIDER=whisper
+psycopg[binary]>=3.1   # only needed for a PostgreSQL DATABASE_URL
+# mysqlclient          # only needed for a MySQL DATABASE_URL
