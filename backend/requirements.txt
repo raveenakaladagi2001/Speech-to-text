@@ -8,6 +8,5 @@ google-genai>=1.0
 gtts>=2.5
 edge-tts>=6.1          # professional neural voices for Listen (falls back to gTTS if missing)
 numpy
-faster-whisper>=1.0    # only needed when STT_PROVIDER=whisper
 psycopg[binary]>=3.1   # only needed for a PostgreSQL DATABASE_URL
 # mysqlclient          # only needed for a MySQL DATABASE_URL
