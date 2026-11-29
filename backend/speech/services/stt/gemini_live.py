@@ -216,9 +216,9 @@ def _parse_summary(raw: str) -> dict:
 
 
 class GeminiLiveSession(STTSession):
-    QUIET_PERIOD = 0.6  # seconds without new transcripts after end-of-audio before we consider it done
+    QUIET_PERIOD = 0.35  # seconds without new transcripts after end-of-audio before we consider it done
     TURN_GRACE = 0.15  # after a post-stop transcript + turn_complete, wait this long for stragglers
-    MAX_DRAIN = 4.0  # hard cap on waiting for trailing transcripts
+    MAX_DRAIN = 2.5  # hard cap on waiting for trailing transcripts
 
     def __init__(self, client: Any, model: str, language: str, hints: str = "") -> None:
         super().__init__()
