@@ -15,7 +15,7 @@ const WAVE = Array.from({ length: 28 });
 const BLANK = " ";
 
 export function HomeView({ active }) {
-  const { version, startRecording, pickFile, openEditor, showView, config } = useApp();
+  const { version, startRecording, pickFile, openEditor, showView, config, live } = useApp();
   const shortLang = useShortLang();
   const [data, setData] = useState({ list: null, stats: null, error: false });
   const hello = useMemo(() => (active ? greeting() : "Welcome"), [active]);
@@ -44,7 +44,7 @@ export function HomeView({ active }) {
           <h1>What would you like to transcribe?</h1>
           <p className="lede">Record live, upload audio or write a note. Speak in English, Hindi, Kannada or a mix of them, and get an accurate transcript with an AI summary.</p>
           <div className="hero-cta">
-            <button id="hero-start" className="btn-hero" type="button" onClick={startRecording}><span className="hero-dot" />Start recording</button>
+            <button id="hero-start" className="btn-hero" type="button" onPointerEnter={() => live.prewarm()} onClick={startRecording}><span className="hero-dot" />Start recording</button>
             <button id="hero-upload" className="btn-hero-ghost" type="button" onClick={pickFile}>Upload audio</button>
           </div>
           <ul className="hero-points" aria-label="Highlights">
@@ -65,7 +65,7 @@ export function HomeView({ active }) {
       </div>
 
       <div className="action-cards">
-        <button id="home-record" className="action-card is-primary" type="button" onClick={startRecording}>
+        <button id="home-record" className="action-card is-primary" type="button" onPointerEnter={() => live.prewarm()} onClick={startRecording}>
           <span className="ac-icon"><Icon name="mic" /></span>
           <span className="ac-text"><b>Record live</b><small>Speak and watch the words appear</small></span>
           <span className="ac-arrow"><Icon name="right" /></span>

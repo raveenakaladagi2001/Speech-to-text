@@ -12,7 +12,7 @@ const TABS = [
 ];
 
 export function Sidebar({ config, configError, view, showView }) {
-  const { openPalette, resolvedTheme, setThemeMode } = useApp();
+  const { openPalette, resolvedTheme, setThemeMode, live } = useApp();
   const provider = config?.provider;
   const badge = configError ? { text: "Offline", cls: "warn" }
     : provider ? { text: provider.ready ? provider.label : `${provider.label} · not configured`, cls: provider.ready ? "ok" : "warn" }
@@ -41,6 +41,7 @@ export function Sidebar({ config, configError, view, showView }) {
             key={t.id}
             className="tab" role="tab" id={`tab-${t.id}`} aria-controls={`view-${t.id}`}
             aria-selected={view === t.id} tabIndex={view === t.id ? 0 : -1} title={t.title}
+            onPointerEnter={t.id === "live" ? () => live.prewarm() : undefined}
             onClick={() => showView(t.id)} onKeyDown={(e) => onTabKey(e, i)}
           >
             <svg viewBox="0 0 24 24" aria-hidden="true">{t.path}</svg>

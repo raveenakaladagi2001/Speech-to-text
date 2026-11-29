@@ -6,10 +6,17 @@ Protocol (client -> server):
 Protocol (server -> client), JSON text frames:
   * {"type": "ready", "provider": ..., "max_seconds": ...}
   * {"type": "transcript", "committed": ..., "interim": ..., "text": ...}
-  * {"type": "status", "state": "finalizing" | "refining"}
+  * {"type": "status", "state": "finalizing"}
   * {"type": "notice", "code": ..., "message": ...}
-  * {"type": "final", "text": ..., "duration_seconds": ...}
+  * {"type": "final", "text": ..., "duration_seconds": ..., "refining": true | false}
+        sent right after the last audio is drained. With "refining": true the accurate version follows:
+  * {"type": "refined", "text": ...}   (text is empty when the accuracy pass produced nothing better)
+  * {"type": "idle"}                   (a standby connection that nobody used was closed)
   * {"type": "error", "message": ...}
+
+Standby ("?warm=1"): the browser opens the connection and the speech session ahead of time (when the user is about to
+record), so pressing Start only has to open the microphone. The recording clock starts at the first audio frame, and an
+unused standby connection is closed after STANDBY_SECONDS.
 """
 
 import asyncio
@@ -33,6 +40,7 @@ logger = logging.getLogger(__name__)
 SILENCE_RMS = 60  # of 32768: below this the clip is treated as silence
 POLICY_VIOLATION = 4008  # Daphne only allows 1000 or 3000-4999 for server-initiated closes
 INTERNAL_ERROR = 4011
+STANDBY_SECONDS = 120  # how long an unused standby connection is kept
 
 
 def _is_silent(pcm: bytes) -> bool:
@@ -53,7 +61,9 @@ class TranscribeConsumer(AsyncWebsocketConsumer):
         self.hints = ""
         self.buffer = TranscriptBuffer()
         self.audio = bytearray()
-        self.started = 0.0
+        self.started: float | None = 0.0  # None while a standby connection waits for its first audio
+        self.warm = False
+        self.idle_task: asyncio.Task | None = None
         self.events_task: asyncio.Task | None = None
         self.final_task: asyncio.Task | None = None
         self.refine_task: asyncio.Task | None = None
@@ -105,6 +115,7 @@ class TranscribeConsumer(AsyncWebsocketConsumer):
         query = parse_qs(self.scope.get("query_string", b"").decode("utf-8", "replace"))
         self.language = query.get("language", ["auto"])[0]
         self.hints = query.get("hints", [""])[0]
+        self.warm = query.get("warm", ["0"])[0] == "1"
         if self.language not in LANGUAGES or len(self.hints) > 600:
             await self._reject("Unsupported language.", POLICY_VIOLATION)
             return
@@ -125,11 +136,21 @@ class TranscribeConsumer(AsyncWebsocketConsumer):
 
         await self._send({"type": "ready", "provider": self.provider.name, "max_seconds": self.settings.max_session_seconds})
         self.events_task = asyncio.create_task(self._forward_events())
-        self.started = time.monotonic()
+        if self.warm:
+            self.started = None  # the recording clock starts with the first audio frame
+            self.idle_task = asyncio.create_task(self._close_if_unused())
+        else:
+            self.started = time.monotonic()
+
+    async def _close_if_unused(self) -> None:
+        await asyncio.sleep(STANDBY_SECONDS)
+        if self.started is None and not self.finalizing and not self.gone:
+            await self._send({"type": "idle"})
+            await self._close()
 
     async def disconnect(self, code) -> None:
         self.gone = True
-        for task in (self.final_task, self.refine_task, self.events_task):
+        for task in (self.final_task, self.refine_task, self.events_task, self.idle_task):
             if task and not task.done():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -148,6 +169,10 @@ class TranscribeConsumer(AsyncWebsocketConsumer):
             return
 
         if bytes_data is not None:
+            if self.started is None:  # first audio on a standby connection: the recording begins now
+                self.started = time.monotonic()
+                if self.idle_task:
+                    self.idle_task.cancel()
             if not bytes_data or len(bytes_data) > self.settings.max_audio_chunk_bytes or len(bytes_data) % 2:
                 await self._send({"type": "notice", "code": "bad_frame", "message": "Ignored an invalid audio frame."})
             else:
@@ -165,7 +190,7 @@ class TranscribeConsumer(AsyncWebsocketConsumer):
             if kind == "ping":
                 await self._send({"type": "pong"})
 
-        if time.monotonic() - self.started >= self.settings.max_session_seconds:
+        if self.started is not None and time.monotonic() - self.started >= self.settings.max_session_seconds:
             await self._send(
                 {
                     "type": "notice",
@@ -217,17 +242,19 @@ class TranscribeConsumer(AsyncWebsocketConsumer):
                 except Exception:
                     logger.warning("Finalising transcript did not complete cleanly", exc_info=True)
                 final_text = self.buffer.text
-                if self.refine_task is not None:
-                    await self._send({"type": "status", "state": "refining"})
+                duration = round(len(self.audio) / BYTES_PER_SECOND, 2)
+                if self.refine_task is None:
+                    await self._send({"type": "final", "text": final_text, "duration_seconds": duration, "refining": False})
+                else:
+                    # Show the live transcript immediately and send the accurate version when it is ready, instead of
+                    # making the user wait for the accuracy pass.
+                    await self._send({"type": "final", "text": final_text, "duration_seconds": duration, "refining": True})
+                    refined = ""
                     try:
-                        refined = await self.refine_task
-                        if refined:
-                            final_text = refined
+                        refined = (await self.refine_task) or ""
                     except Exception:
                         logger.warning("Accuracy pass failed; keeping the live transcript", exc_info=True)
-                await self._send(
-                    {"type": "final", "text": final_text, "duration_seconds": round(len(self.audio) / BYTES_PER_SECOND, 2)}
-                )
+                    await self._send({"type": "refined", "text": refined})
         except asyncio.CancelledError:
             raise
         except Exception:

@@ -47,6 +47,11 @@ export class LiveEngine {
     this.pausedMs = 0; this.pausedAt = 0; this.maxLevel = 0; this.silentWarned = false; this.frozen = null;
     this.previewWords = []; this.previewStamps = []; this.previewDone = []; this.previewConsumed = 0;
     this.wantPreview = false; this.previewWarned = false;
+    this.polishing = false; // the transcript is shown and its more accurate version is on the way
+    this.polishLocked = false; // the user saved the draft: do not replace it
+    this.awaitRefine = false; // nothing usable to show yet, waiting for the accurate version
+    this.standby = null; // a connection to the server opened ahead of the click
+    this.warmCtx = null; this.warmEngine = null; // an audio engine prepared ahead of the click
   }
 
   get env() { return this.getEnv(); }
@@ -82,6 +87,9 @@ export class LiveEngine {
   dispose() {
     this.render = () => {};
     this.teardown();
+    this.closeSocket();
+    this.dropStandby();
+    this.closeWarmCtx();
   }
 
   setTitle(value) { this.title = value; this.render(); }
@@ -229,6 +237,7 @@ export class LiveEngine {
     if (this.text && !this.saved && !(await env.confirm({ title: "Replace current transcript?", message: "Starting a new recording discards the unsaved transcript.", okLabel: "Start new" }))) return;
 
     env.tts.stop();
+    this.cancelPolish();
     const sid = ++this.sid; // every await below re-checks this: stop() during "Connecting" invalidates it
     this.startedAt = 0; this.frozen = null;
     this.committed = this.interim = this.finalText = "";
@@ -296,26 +305,109 @@ export class LiveEngine {
 
   /** Create the audio context and load the microphone processor (embedded in the app, so no network request). */
   prepareAudioContext() {
-    try {
-      this.ctx = new AudioContext({ sampleRate: 16000 });
-    } catch {
-      this.ctx = new AudioContext();
+    const fresh = () => {
+      try {
+        this.ctx = new AudioContext({ sampleRate: 16000 });
+      } catch {
+        this.ctx = new AudioContext();
+      }
+      const ctx = this.ctx;
+      return withTimeout(loadPcmWorklet(ctx), 8000, "the audio engine did not load in time")
+        .then(() => withTimeout(ctx.resume(), 2500).catch(() => {}));
+    };
+    const warm = this.warmCtx;
+    if (warm && warm.state !== "closed") { // prepared ahead of the click by prewarm(): nothing left to load
+      const engine = this.warmEngine;
+      this.ctx = warm; this.warmCtx = null; this.warmEngine = null;
+      return engine.then(() => withTimeout(warm.resume(), 2500).catch(() => {})).catch(() => fresh());
     }
-    const ctx = this.ctx;
-    return withTimeout(loadPcmWorklet(ctx), 8000, "the audio engine did not load in time")
-      .then(() => withTimeout(ctx.resume(), 2500).catch(() => {}));
+    return fresh();
   }
 
-  /** Open the live connection to the server right away. It answers with {"type":"ready"} when the speech session is up. */
+  /* ----------------------------------------------- getting ready ahead of the click */
+  /**
+   * Prepare to record before Start is pressed: open the connection to the server and start the speech session, and
+   * load the audio engine. Pressing Start then only has to open the microphone. Cheap and safe to call often.
+   */
+  prewarm() {
+    const env = this.env;
+    if (!IDLE_LIKE.includes(this.status) || this.polishing || !env.config?.provider.ready) return;
+    this.warmAudio();
+    const hints = (env.prefs().hints || "").slice(0, 600).trim();
+    const language = env.language();
+    const key = `${language}|${hints}`;
+    if (this.standby) {
+      if (this.standby.key === key) return;
+      this.dropStandby(); // the language or custom words changed
+    }
+    let ws;
+    try {
+      ws = new WebSocket(`${WS_BASE}/ws/transcribe?language=${encodeURIComponent(language)}${hints ? `&hints=${encodeURIComponent(hints)}` : ""}&warm=1`);
+    } catch {
+      return;
+    }
+    ws.binaryType = "arraybuffer";
+    const sb = { ws, key, ready: false };
+    sb.timer = setTimeout(() => this.dropStandby(sb), 110000); // the server closes unused ones at 120 s
+    sb.pingTimer = setInterval(() => ws.readyState === 1 && ws.send('{"type":"ping"}'), 25000);
+    ws.onmessage = (e) => {
+      try {
+        const m = JSON.parse(e.data);
+        if (m.type === "ready") sb.ready = true;
+        else if (m.type === "error" || m.type === "idle") this.dropStandby(sb);
+      } catch { /* ignore */ }
+    };
+    ws.onerror = ws.onclose = () => this.dropStandby(sb); // quietly: a real Start opens a fresh connection and reports problems
+    this.standby = sb;
+  }
+
+  dropStandby(sb = this.standby) {
+    if (!sb) return;
+    clearTimeout(sb.timer); clearInterval(sb.pingTimer);
+    sb.ws.onmessage = sb.ws.onerror = sb.ws.onclose = null;
+    try { sb.ws.close(); } catch { /* closed */ }
+    if (this.standby === sb) this.standby = null;
+  }
+
+  warmAudio() {
+    if (this.warmCtx && this.warmCtx.state !== "closed") return;
+    let ctx;
+    try {
+      ctx = new AudioContext({ sampleRate: 16000 });
+    } catch {
+      try { ctx = new AudioContext(); } catch { return; }
+    }
+    this.warmCtx = ctx;
+    this.warmEngine = loadPcmWorklet(ctx);
+    this.warmEngine.catch(() => { if (this.warmCtx === ctx) this.closeWarmCtx(); });
+  }
+
+  closeWarmCtx() {
+    const ctx = this.warmCtx;
+    this.warmCtx = null; this.warmEngine = null;
+    ctx?.close().catch(() => {});
+  }
+
+  /** Open the live connection to the server right away (or take over the standby one). It answers {"type":"ready"} when the speech session is up. */
   openSocket(sid) {
-    const hints = (this.env.prefs().hints || "").slice(0, 600);
-    const hintsParam = hints.trim() ? `&hints=${encodeURIComponent(hints)}` : "";
-    this.ws = new WebSocket(`${WS_BASE}/ws/transcribe?language=${encodeURIComponent(this.language)}${hintsParam}`);
-    this.ws.binaryType = "arraybuffer";
+    const hints = (this.env.prefs().hints || "").slice(0, 600).trim();
+    const sb = this.standby;
+    if (sb && sb.key === `${this.language}|${hints}` && sb.ws.readyState <= 1) {
+      // The connection was opened ahead of the click: take it over, it is usually ready already.
+      this.standby = null;
+      clearTimeout(sb.timer); clearInterval(sb.pingTimer);
+      this.ws = sb.ws;
+      this.ready = sb.ready;
+    } else {
+      this.dropStandby();
+      this.ws = new WebSocket(`${WS_BASE}/ws/transcribe?language=${encodeURIComponent(this.language)}${hints ? `&hints=${encodeURIComponent(hints)}` : ""}`);
+      this.ws.binaryType = "arraybuffer";
+    }
     this.ws.onmessage = (e) => this.onMessage(JSON.parse(e.data));
     this.ws.onerror = () => { if (this.status === "connecting") this.fail("Could not connect to the transcription service. Is the backend running?"); };
     this.ws.onclose = () => this.onClose();
     this.pingId = setInterval(() => this.ws?.readyState === 1 && this.ws.send('{"type":"ping"}'), 15000);
+    if (this.ready) return;
     // The free hosting plan puts the server to sleep when it is idle: the first connection after a pause can take up
     // to a minute. Say so instead of looking frozen.
     this.wakeTimer = setTimeout(() => {
@@ -349,6 +441,7 @@ export class LiveEngine {
     if (this.text && !this.saved && !(await env.confirm({ title: "Replace current transcript?", message: "Transcribing a file discards the unsaved transcript.", okLabel: "Replace" }))) return;
 
     env.tts.stop();
+    this.cancelPolish();
     const sid = ++this.sid;
     this.committed = this.interim = this.finalText = ""; this.saved = false; this.segments = []; this.segCommitted = "";
     this.clearPreview();
@@ -399,7 +492,6 @@ export class LiveEngine {
         break;
       case "status":
         if (m.state === "finalizing") this.setStatus("finalizing", "Finalizing…");
-        else if (m.state === "refining") this.setStatus("finalizing", "Improving accuracy…");
         break;
       case "notice":
         env.toast(m.message, m.code === "bad_frame" ? "warning" : "info");
@@ -407,12 +499,28 @@ export class LiveEngine {
       case "final":
         this.finalText = (m.text || "").trim();
         this.duration = m.duration_seconds || 0;
+        if (m.refining) {
+          // Show the transcript right away; the more accurate version arrives a moment later ("refined").
+          this.releaseAudio(); clearInterval(this.timerId);
+          if (this.finalText) {
+            this.polishing = true; this.polishLocked = false; this.flashSeq++;
+            this.setStatus("done", "Done");
+          } else {
+            this.awaitRefine = true; // nothing usable yet: wait for the accurate version
+            this.setStatus("finalizing", "Improving accuracy…");
+          }
+          break;
+        }
         this.teardown();
         if (this.finalText) { this.flashSeq++; this.finalSeq++; }
         else env.toast("No speech was detected. Try again closer to the microphone.", "warning");
         this.setStatus("done", this.finalText ? "Done" : "No speech detected");
         break;
+      case "refined":
+        this.endPolish((m.text || "").trim());
+        break;
       case "error":
+        if (this.polishing || this.awaitRefine) { this.endPolish(""); break; } // keep the transcript we already have
         this.fail(m.message);
         break;
       default:
@@ -420,12 +528,51 @@ export class LiveEngine {
   }
 
   onClose() {
+    if (this.polishing || this.awaitRefine) { this.endPolish(""); return; }
     if (this.status === "recording" || this.status === "connecting") this.fail("Connection to the server was lost.");
     else if (this.status === "finalizing") {
       this.finalText = (this.committed + this.interim).trim();
       this.teardown();
       this.setStatus("done", "Done");
     }
+  }
+
+  /** The accurate version arrived (text is empty when it was not any better): swap it in unless the draft was saved. */
+  endPolish(text) {
+    const env = this.env;
+    if (this.awaitRefine) {
+      this.awaitRefine = false;
+      this.finalText = text || `${this.committed} ${this.interim}`.trim();
+      if (this.finalText) { this.flashSeq++; this.finalSeq++; }
+      else env.toast("No speech was detected. Try again closer to the microphone.", "warning");
+      this.closeSocket();
+      this.setStatus("done", this.finalText ? "Done" : "No speech detected");
+      return;
+    }
+    if (!this.polishing) return;
+    this.polishing = false;
+    if (text && !this.polishLocked) { this.finalText = text; this.flashSeq++; }
+    this.finalSeq++; // the automatic summary now runs on the final text
+    this.closeSocket();
+    this.render();
+  }
+
+  /** The user saved the draft: keep exactly that text (do not swap in the accurate version afterwards). */
+  lockDraft() { if (this.polishing) this.polishLocked = true; }
+
+  cancelPolish() {
+    this.polishing = false; this.awaitRefine = false; this.polishLocked = false;
+    this.closeSocket();
+  }
+
+  /** Close the server connection (the recording itself is already over). */
+  closeSocket() {
+    clearInterval(this.pingId); clearTimeout(this.readyTimer); clearTimeout(this.wakeTimer);
+    if (this.ws) {
+      this.ws.onclose = this.ws.onerror = this.ws.onmessage = null;
+      try { this.ws.close(); } catch { /* closed */ }
+    }
+    this.ws = null; this.ready = false; this.pending = [];
   }
 
   /* ------------------------------------------------------------- stop */
@@ -485,6 +632,7 @@ export class LiveEngine {
   /** Clear the transcript (after saving or discarding). */
   reset() {
     this.env.tts.stop();
+    this.cancelPolish();
     this.clearPreview();
     this.committed = this.interim = this.finalText = ""; this.saved = false; this.duration = 0; this.segments = []; this.segCommitted = "";
     this.title = "";

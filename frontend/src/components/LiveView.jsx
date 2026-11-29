@@ -170,6 +170,15 @@ export function LiveView({ active }) {
     return () => document.removeEventListener("keydown", onKey);
   }, [active, live, openFind]);
 
+  /* ---- get ready ahead of the click: connection + speech session + audio engine, so Start only has to open the mic */
+  useEffect(() => {
+    if (!active) return undefined;
+    if (live.isIdleLike) live.prewarm();
+    const onVisible = () => { if (document.visibilityState === "visible" && live.isIdleLike) live.prewarm(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [active, language, prefs.hints, live.status, config.provider.ready, live]);
+
   /* ---- derived values */
   const status = live.status;
   const recording = status === "recording";
@@ -180,9 +189,12 @@ export function LiveView({ active }) {
   const max = config.limits.max_session_seconds;
   const frac = Math.min(1, elapsed / max);
   const provider = config.provider;
-  const steps = status === "done" ? (live.finalText ? ["done", "done", "done"] : STEP_STATES.idle) : STEP_STATES[status] || STEP_STATES.idle;
+  const polishing = live.polishing; // the transcript is on screen and its more accurate version is on the way
+  const steps = status === "done"
+    ? (polishing ? ["done", "active", "idle"] : live.finalText ? ["done", "done", "done"] : STEP_STATES.idle)
+    : STEP_STATES[status] || STEP_STATES.idle;
   const draftLive = live.isActive && !!(live.committed || live.interim || live.previewTail());
-  const draftFinal = status === "done" && !!live.finalText;
+  const draftFinal = status === "done" && !!live.finalText && !polishing;
   const words = countWords(text);
 
   const save = () => openEditor({
@@ -232,9 +244,9 @@ export function LiveView({ active }) {
                 <span id="status-pill" className="status-pill" data-state={status} data-paused={String(live.paused && recording)}>
                   <span className="dot" /><span className="label">{live.statusLabel}</span>
                 </span>
-                {(draftLive || draftFinal) && (
-                  <span id="draft-badge" className={draftLive ? "tag tag-blue is-draft" : "tag tag-green"}>
-                    {draftLive ? "Live draft · refined when you stop" : "Final"}
+                {(draftLive || polishing || draftFinal) && (
+                  <span id="draft-badge" className={draftLive || polishing ? "tag tag-blue is-draft" : "tag tag-green"}>
+                    {polishing ? "Improving accuracy…" : draftLive ? "Live draft · refined when you stop" : "Final"}
                   </span>
                 )}
                 <label className="sr-only" htmlFor="language-select">Spoken language</label>
@@ -342,7 +354,7 @@ export function LiveView({ active }) {
               id="record-btn" ref={recordBtnRef} type="button"
               className={`rec-btn${recording ? " is-recording" : ""}${busy ? " is-busy" : ""}`}
               disabled={status === "finalizing"} aria-pressed={recording} aria-label={recording ? "Stop recording" : "Start recording"}
-              onClick={() => live.toggleRecording()}
+              onPointerEnter={() => live.prewarm()} onFocus={() => live.prewarm()} onClick={() => live.toggleRecording()}
             >
               <span className="record-icon" aria-hidden="true"><Icon name={busy ? "loader" : recording ? "stop" : "mic"} /></span>
               <span className="rec-label">{recording ? "Stop recording" : status === "connecting" ? "Connecting…" : status === "finalizing" ? "Processing…" : "Start recording"}</span>
