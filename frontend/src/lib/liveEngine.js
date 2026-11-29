@@ -9,8 +9,8 @@
  */
 import { api, API_BASE, WS_BASE } from "./api.js";
 import { audioDuration, countWords, fmtClock, guessAudioType, withTimeout } from "./format.js";
+import { loadPcmWorklet } from "./pcmWorklet.js";
 
-const WORKLET_URL = `${import.meta.env.BASE_URL}pcm-worklet.js`;
 const ACTIVE = ["connecting", "recording", "finalizing"];
 const IDLE_LIKE = ["idle", "done", "error"];
 
@@ -240,8 +240,16 @@ export class LiveEngine {
     this.setStatus("connecting", "Connecting…");
     this.clearPreview();
 
-    // 1) Microphone. The first time, the browser shows a permission prompt: say so, and don't wait silently.
+    // The slow parts run at the same time instead of one after another: the connection to the server (several network
+    // round trips), the microphone permission, and the audio engine. Recording begins once the server AND the microphone
+    // are both ready (see beginIfReady), so nothing waits for something it does not depend on.
+    this.ready = false; this.audioReady = false; this.begun = false;
+    this.openSocket(sid);
     this.stage("Waiting for microphone permission…");
+    const engine = this.prepareAudioContext();
+    engine.catch(() => {}); // a failure is reported below, where the engine is awaited
+
+    // Microphone. The first time, the browser shows a permission prompt: say so, and don't wait silently.
     const permHint = setTimeout(() => {
       if (sid === this.sid && this.status === "connecting") env.toast("Waiting for microphone permission. Look for the prompt near the address bar and choose Allow.", "info", 9000);
     }, 4000);
@@ -262,17 +270,10 @@ export class LiveEngine {
       return;
     }
 
-    // 2) Audio engine (never wait forever: a suspended context must not leave the UI stuck on "Connecting").
-    this.stage("Starting the audio engine…");
+    // Audio engine (never wait forever: a suspended context must not leave the UI stuck on "Connecting").
     this.startPreview();
     try {
-      this.ctx = new AudioContext({ sampleRate: 16000 });
-    } catch {
-      this.ctx = new AudioContext();
-    }
-    try {
-      await withTimeout(this.ctx.audioWorklet.addModule(WORKLET_URL), 8000, "the audio engine did not load in time");
-      await withTimeout(this.ctx.resume(), 2500).catch(() => {});
+      await engine;
       if (sid !== this.sid) return;
       const src = this.ctx.createMediaStreamSource(this.stream);
       this.node = new AudioWorkletNode(this.ctx, "pcm-processor");
@@ -289,10 +290,25 @@ export class LiveEngine {
       this.fail(`Audio capture failed: ${e.message}`);
       return;
     }
+    this.audioReady = true;
+    this.beginIfReady();
+  }
 
-    // 3) Speech service. If it does not answer, say so instead of spinning forever.
-    this.stage("Connecting to the speech service…");
-    const hints = (env.prefs().hints || "").slice(0, 600);
+  /** Create the audio context and load the microphone processor (embedded in the app, so no network request). */
+  prepareAudioContext() {
+    try {
+      this.ctx = new AudioContext({ sampleRate: 16000 });
+    } catch {
+      this.ctx = new AudioContext();
+    }
+    const ctx = this.ctx;
+    return withTimeout(loadPcmWorklet(ctx), 8000, "the audio engine did not load in time")
+      .then(() => withTimeout(ctx.resume(), 2500).catch(() => {}));
+  }
+
+  /** Open the live connection to the server right away. It answers with {"type":"ready"} when the speech session is up. */
+  openSocket(sid) {
+    const hints = (this.env.prefs().hints || "").slice(0, 600);
     const hintsParam = hints.trim() ? `&hints=${encodeURIComponent(hints)}` : "";
     this.ws = new WebSocket(`${WS_BASE}/ws/transcribe?language=${encodeURIComponent(this.language)}${hintsParam}`);
     this.ws.binaryType = "arraybuffer";
@@ -300,9 +316,26 @@ export class LiveEngine {
     this.ws.onerror = () => { if (this.status === "connecting") this.fail("Could not connect to the transcription service. Is the backend running?"); };
     this.ws.onclose = () => this.onClose();
     this.pingId = setInterval(() => this.ws?.readyState === 1 && this.ws.send('{"type":"ping"}'), 15000);
+    // The free hosting plan puts the server to sleep when it is idle: the first connection after a pause can take up
+    // to a minute. Say so instead of looking frozen.
+    this.wakeTimer = setTimeout(() => {
+      if (sid === this.sid && this.status === "connecting" && !this.ready) this.stage("Waking up the server… the first start after a quiet period can take up to a minute.");
+    }, 5000);
     this.readyTimer = setTimeout(() => {
-      if (sid === this.sid && this.status === "connecting") this.fail("The speech service did not respond in time. Check that the backend is running, then try again.");
-    }, 15000);
+      if (sid === this.sid && this.status === "connecting" && !this.ready) this.fail("The speech service did not respond in time. Check that the backend is running, then try again.");
+    }, 70000);
+  }
+
+  /** Start recording once both the server connection and the microphone are ready. */
+  beginIfReady() {
+    if (this.begun || !this.ready || !this.audioReady || this.status !== "connecting") return;
+    this.begun = true;
+    this.startedAt = performance.now();
+    this.timerId = setInterval(() => this.tick(), 250);
+    this.tick();
+    this.setStatus("recording", "Recording");
+    this.pending.forEach((b) => this.ws.send(b));
+    this.pending = [];
   }
 
   /* ------------------------------------------------------ file upload */
@@ -354,14 +387,9 @@ export class LiveEngine {
     const env = this.env;
     switch (m.type) {
       case "ready":
-        clearTimeout(this.readyTimer);
+        clearTimeout(this.readyTimer); clearTimeout(this.wakeTimer);
         this.ready = true;
-        this.startedAt = performance.now();
-        this.timerId = setInterval(() => this.tick(), 250);
-        this.tick();
-        this.setStatus("recording", "Recording");
-        this.pending.forEach((b) => this.ws.send(b));
-        this.pending = [];
+        this.beginIfReady();
         break;
       case "transcript":
         if ((m.committed || "").length > this.committed.length) this.consumePreview();
@@ -446,12 +474,12 @@ export class LiveEngine {
 
   teardown() {
     this.releaseAudio();
-    clearInterval(this.timerId); clearInterval(this.pingId); clearTimeout(this.readyTimer);
+    clearInterval(this.timerId); clearInterval(this.pingId); clearTimeout(this.readyTimer); clearTimeout(this.wakeTimer);
     if (this.ws) {
       this.ws.onclose = this.ws.onerror = this.ws.onmessage = null;
       try { this.ws.close(); } catch { /* closed */ }
     }
-    this.ws = null; this.ready = false; this.pending = []; this.paused = false;
+    this.ws = null; this.ready = false; this.audioReady = false; this.begun = false; this.pending = []; this.paused = false;
   }
 
   /** Clear the transcript (after saving or discarding). */

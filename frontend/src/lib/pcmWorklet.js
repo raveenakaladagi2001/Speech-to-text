@@ -1,4 +1,12 @@
-// Captures mic audio, downsamples to 16 kHz mono PCM16 and posts ~100 ms chunks to the main thread.
+/**
+ * The microphone processor, embedded in the app instead of being a separate file.
+ * A separate file costs a network round trip every time a recording starts (several hundred milliseconds on a slow
+ * connection); embedded, it loads instantly from memory.
+ *
+ * It captures mic audio, downsamples to 16 kHz mono PCM16 and posts ~100 ms chunks to the main thread, plus a level
+ * reading for the meter.
+ */
+const SOURCE = `
 class PCMProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
@@ -43,3 +51,12 @@ class PCMProcessor extends AudioWorkletProcessor {
 }
 
 registerProcessor("pcm-processor", PCMProcessor);
+`;
+
+let blobUrl = null;
+
+/** Register the "pcm-processor" worklet on an AudioContext (no network request). */
+export function loadPcmWorklet(ctx) {
+  if (!blobUrl) blobUrl = URL.createObjectURL(new Blob([SOURCE], { type: "text/javascript" }));
+  return ctx.audioWorklet.addModule(blobUrl);
+}

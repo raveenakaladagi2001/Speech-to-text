@@ -150,6 +150,8 @@ class GeminiLiveProvider(STTProvider):
             temperature=0.2,
             response_mime_type="application/json",
             response_schema=SUMMARY_SCHEMA,
+            # A summary does not need a reasoning pass: switching it off cuts about a second off every summary.
+            thinking_config=types.ThinkingConfig(thinking_budget=0),
             http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1)),
         )
         client = self._get_client()

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useApp } from "../AppContext.js";
 import { API_BASE, WS_BASE } from "../lib/api.js";
 import { withTimeout } from "../lib/format.js";
+import { loadPcmWorklet } from "../lib/pcmWorklet.js";
 import { Dialog } from "./Dialog.jsx";
 import { Icon } from "./Icon.jsx";
 
@@ -14,7 +15,6 @@ const STEPS = [
   ["audio", "Audio engine loads"],
   ["socket", "Live connection works"],
 ];
-const WORKLET_URL = `${import.meta.env.BASE_URL}pcm-worklet.js`;
 const initialRows = () => Object.fromEntries(STEPS.map(([id]) => [id, { state: "idle", detail: "Waiting…" }]));
 
 /** Tests every step between the microphone and the speech service. Opening the dialog starts a run. */
@@ -100,7 +100,7 @@ export function DiagnosticsDialog({ open, runToken, onClose }) {
     result.audio = await step("audio", async () => {
       const ctx = new AudioContext();
       try {
-        await withTimeout(ctx.audioWorklet.addModule(WORKLET_URL), 8000, "The audio engine did not load in time");
+        await withTimeout(loadPcmWorklet(ctx), 8000, "The audio engine did not load in time");
         return { state: "ok", detail: "Audio engine loaded" };
       } finally { ctx.close().catch(() => {}); }
     });

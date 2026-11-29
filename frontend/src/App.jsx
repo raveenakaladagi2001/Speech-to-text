@@ -12,7 +12,7 @@ import { ShortcutsDialog } from "./components/ShortcutsDialog.jsx";
 import { Sidebar } from "./components/Sidebar.jsx";
 import { Toasts } from "./components/Toasts.jsx";
 import { ViewerDialog } from "./components/ViewerDialog.jsx";
-import { api } from "./lib/api.js";
+import { api, API_BASE } from "./lib/api.js";
 import { store } from "./lib/store.js";
 import { useLive } from "./lib/useLive.js";
 import { useTTS } from "./lib/useTTS.js";
@@ -32,17 +32,32 @@ const loadPrefs = () => ({
 
 export default function App() {
   /* ------------------------------------------------------------ configuration from the backend */
-  const [config, setConfig] = useState(null);
+  // The settings rarely change, so the last copy is kept in the browser: the app opens instantly even when the server is
+  // slow or asleep, and the fresh copy replaces it as soon as it arrives.
+  const [config, setConfig] = useState(() => {
+    try { return JSON.parse(store.get("config:v1") || "null"); } catch { return null; }
+  });
   const [configError, setConfigError] = useState(null);
   const loadConfig = useCallback(async () => {
     setConfigError(null);
     try {
-      setConfig(await api("/api/config"));
+      const fresh = await api("/api/config");
+      setConfig(fresh);
+      store.set("config:v1", JSON.stringify(fresh));
     } catch (e) {
       setConfigError(e.message);
     }
   }, []);
   useEffect(() => { loadConfig(); }, [loadConfig]);
+
+  // Free hosting puts an idle server to sleep after ~15 minutes, and waking it takes up to a minute. While the page is
+  // open and visible, a tiny request every 4 minutes keeps it awake so recording and Listen start right away.
+  useEffect(() => {
+    const ping = () => { if (document.visibilityState === "visible") fetch(`${API_BASE}/api/health`, { cache: "no-store" }).catch(() => {}); };
+    const id = setInterval(ping, 4 * 60 * 1000);
+    document.addEventListener("visibilitychange", ping);
+    return () => { clearInterval(id); document.removeEventListener("visibilitychange", ping); };
+  }, []);
   const languages = useMemo(() => new Map((config?.languages || []).map((l) => [l.code, l.label])), [config]);
   const langLabel = useCallback((code) => languages.get(code) || code, [languages]);
 
