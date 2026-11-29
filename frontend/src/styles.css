@@ -696,6 +696,7 @@ select.input,
   display: grid;
   grid-template-columns: minmax(0, 1fr) 21rem;
   gap: var(--gutter);
+  grid-template-rows: minmax(0, 1fr); /* the row keeps the workspace height, so long text scrolls instead of growing the page */
   height: max(32rem, calc(100dvh - var(--topbar-h) - 2 * var(--gutter)));
 }
 
@@ -7699,9 +7700,9 @@ h1 {
 
   body[data-view="live"] .view-live .workspace,
   body[data-view="live"] .view-live .alert + .workspace {
-    flex: 1;
-    height: auto;
+    flex: 1 1 0;
     min-height: 32rem;
+    max-height: max(32rem, calc(100dvh - var(--topbar-h) - 2 * var(--gutter))); /* long transcripts scroll inside the panel */
   }
 }
 
@@ -7851,4 +7852,18 @@ h1 {
 
 .tab:hover:not([aria-selected="true"]) {
   color: #fff;
+}
+
+/* Reset button next to the record button (its icon is drawn with strokes, not fills) */
+#reset-btn svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+#reset-btn:hover {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border-strong));
 }

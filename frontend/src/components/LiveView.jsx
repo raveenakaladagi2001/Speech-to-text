@@ -205,6 +205,15 @@ export function LiveView({ active }) {
   const discard = async () => {
     if (await confirm({ title: "Discard transcript?", message: "This clears the current transcript without saving it.", okLabel: "Discard" })) live.reset();
   };
+  const canReset = status !== "idle" || !!text;
+  const resetAll = async () => {
+    const ok = await confirm({
+      title: "Reset transcription?",
+      message: live.isActive ? "This stops the recording and clears everything so you can start again." : "This clears the current transcript so you can start again.",
+      okLabel: "Reset",
+    });
+    if (ok) live.restart();
+  };
   const download = (kind) => {
     if (!text) return;
     downloadText(live.title.trim() || defaultTitle(text) || "transcript", text, kind);
@@ -358,6 +367,9 @@ export function LiveView({ active }) {
             >
               <span className="record-icon" aria-hidden="true"><Icon name={busy ? "loader" : recording ? "stop" : "mic"} /></span>
               <span className="rec-label">{recording ? "Stop recording" : status === "connecting" ? "Connecting…" : status === "finalizing" ? "Processing…" : "Start recording"}</span>
+            </button>
+            <button id="reset-btn" className="rec-aux" type="button" hidden={!canReset} aria-label="Reset transcription" title="Reset: clear everything and start again" onClick={resetAll}>
+              <IconLabel name="refresh" label="Reset" />
             </button>
             <span id="timer" className={`timer${recording ? " live" : ""}${frac > 0.85 ? " warn" : ""}`} aria-label="Elapsed time">{fmtClock(elapsed)}</span>
             <div className="meter-wrap" aria-hidden="true">

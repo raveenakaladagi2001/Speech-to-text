@@ -642,6 +642,13 @@ export class LiveEngine {
     this.setStatus("idle", "Ready");
   }
 
+  /** Reset button: stop whatever is running (recording, connecting, processing), throw the transcript away and get ready again. */
+  restart() {
+    this.sid++; // invalidate a pending start()
+    this.teardown();
+    this.reset();
+  }
+
   markSaved() { this.saved = true; }
 
   get wordCount() { return countWords(this.text); }
